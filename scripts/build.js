@@ -174,7 +174,10 @@ function build() {
             throw new Error(`Missing /* @include common.js */ marker in ${target.src}`);
         }
 
-        const compiled = template.replace('    /* @include common.js */', indentedCommon);
+        // Use a replacement function (not a string) so special patterns in the
+        // common source — e.g. the literal '\\$&' inside escapeRegex — are never
+        // interpreted as replacement patterns ($&, $', $1, ...).
+        const compiled = template.replace('    /* @include common.js */', () => indentedCommon);
         fs.writeFileSync(outPath, compiled, 'utf8');
         console.log(`[BUILD] Generated ${target.out}`);
 

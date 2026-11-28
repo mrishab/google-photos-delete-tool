@@ -133,7 +133,7 @@
          element.innerText ||
          element.textContent || '').replace(/\s+/g, ' ').trim();
 
-    const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\    /* @include common.js */');
+    const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
     const textMatchesLabel = (label, text) => {
         const needle = text.toLowerCase();

@@ -671,8 +671,49 @@ async function runAllTests() {
         console.log('✓ TEST 11 PASSED: Semantic [role="checkbox"] prioritized over .ckGgle.\n');
     }
 
+    // -----------------------------------------------------------------------------
+    // Test 12: Shared-module bundling integrity & label-matching semantics
+    // -----------------------------------------------------------------------------
+    console.log('TEST 12: Bundle integrity (no replacement-pattern corruption) & label matching...');
+
+    {
+        // The build expands '/* @include common.js */' via String.replace. If the
+        // replacement is passed as a string, special patterns in the common source
+        // (e.g. the literal '\\$&' inside escapeRegex) are silently substituted with
+        // the matched marker, corrupting every bundle. Regression-guard it:
+        for (const file of ['delete_photos.js', 'delete_albums.js', 'restore_photos.js']) {
+            const code = fs.readFileSync(file, 'utf8');
+            assert(!code.includes('/* @include common.js */'), `${file} must have the @include marker fully expanded by the build`);
+            assert(code.includes("'\\\\$&'"), `${file} must contain the intact escapeRegex replacement string ('\\\\$&')`);
+        }
+
+        // Functional check of the review-mandated matching semantics, evaluated
+        // directly against src/common.js:
+        const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>', {
+            url: 'https://photos.google.com/?hl=en',
+            runScripts: 'outside-only',
+            pretendToBeVisual: true
+        });
+        const commonSrc = fs.readFileSync('src/common.js', 'utf8');
+        dom.window.eval(commonSrc + '\n;window.__commonTest = { escapeRegex, textMatchesLabel, labelMatches };');
+
+        const { escapeRegex, textMatchesLabel, labelMatches } = dom.window.__commonTest;
+
+        assert.strictEqual(escapeRegex('a.b*c'), 'a\\.b\\*c', 'escapeRegex must escape regex metacharacters');
+        assert.strictEqual(textMatchesLabel('Move to trash', 'trash'), true, 'word-boundary match must succeed');
+        assert.strictEqual(textMatchesLabel('Moved to trashland', 'trash'), false, 'substring inside a longer word must NOT match (no includes() false positive)');
+        assert.strictEqual(textMatchesLabel('learn more', 'learn more'), true, 'exact match must succeed (label is pre-lowercased by labelMatches)');
+        assert.strictEqual(textMatchesLabel('Move to trash', 'undo'), false, 'non-matching label must fail');
+
+        const el = dom.window.document.createElement('button');
+        el.setAttribute('aria-label', 'Move 60 items to trash');
+        assert.strictEqual(labelMatches(el, ['trash']), true, 'labelMatches must normalize whitespace and match on word boundaries');
+
+        console.log('✓ TEST 12 PASSED: Bundles are uncorrupted and label matching is boundary-safe.\n');
+    }
+
     console.log('====================================================');
-    console.log(' ALL 11 TEST SUITES PASSED COMPLETELY!');
+    console.log(' ALL 12 TEST SUITES PASSED COMPLETELY!');
     console.log('====================================================');
 }
 
