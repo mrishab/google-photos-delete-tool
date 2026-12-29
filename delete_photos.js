@@ -160,12 +160,7 @@
     const findVisibleDialog = (dialogSelector = COMMON_SELECTORS.dialog) =>
         [...document.querySelectorAll(dialogSelector)].find(isVisible) || null;
 
-    function waitForDialog(runtime, timeout, dialogSelector = COMMON_SELECTORS.dialog) {
-        if (!runtime.state.isRunning) return Promise.resolve(null);
-
-        const existing = findVisibleDialog(dialogSelector);
-        if (existing) return Promise.resolve(existing);
-
+    function observeDomCondition(runtime, checkFn, timeout, onTimeout = checkFn) {
         return new Promise((resolve) => {
             let settled = false;
             let observer = null;
@@ -187,7 +182,7 @@
                     unregisterCleanup();
                     unregisterCleanup = null;
                 }
-                resolve(runtime.state.isRunning ? result : null);
+                resolve(result);
             };
 
             unregisterCleanup = runtime.registerCleanup(() => finish(null));
@@ -197,9 +192,9 @@
                     finish(null);
                     return;
                 }
-                const dialog = findVisibleDialog(dialogSelector);
-                if (dialog) {
-                    finish(dialog);
+                const value = checkFn();
+                if (value) {
+                    finish(value);
                 }
             });
 
@@ -209,9 +204,19 @@
             }
 
             timerId = setTimeout(() => {
-                finish(findVisibleDialog(dialogSelector));
+                finish(runtime.state.isRunning ? onTimeout() : null);
             }, timeout);
         });
+    }
+
+    function waitForDialog(runtime, timeout, dialogSelector = COMMON_SELECTORS.dialog) {
+        if (!runtime.state.isRunning) return Promise.resolve(null);
+
+        const existing = findVisibleDialog(dialogSelector);
+        if (existing) return Promise.resolve(existing);
+
+        const check = () => findVisibleDialog(dialogSelector);
+        return observeDomCondition(runtime, check, timeout, check);
     }
 
     function waitForDialogClose(runtime, dialog, timeout = 5000) {
@@ -219,45 +224,157 @@
             return Promise.resolve();
         }
 
-        return new Promise((resolve) => {
-            let settled = false;
-            let observer = null;
-            let timerId = null;
-            let unregisterCleanup = null;
+        const isClosed = () => !document.contains(dialog) || !isVisible(dialog);
+        return observeDomCondition(runtime, isClosed, timeout, () => true).then(() => undefined);
+    }
 
-            const finish = () => {
-                if (settled) return;
-                settled = true;
-                if (observer) {
-                    observer.disconnect();
-                    observer = null;
-                }
-                if (timerId !== null) {
-                    clearTimeout(timerId);
-                    timerId = null;
-                }
-                if (unregisterCleanup) {
-                    unregisterCleanup();
-                    unregisterCleanup = null;
-                }
-                resolve();
-            };
+    function createPhotoBatchRunner(config) {
+        const {
+            runtime,
+            maxImageCount,
+            pressButtonDelay,
+            maxCheckboxRetries,
+            checkboxRetryDelay,
+            maxDialogs,
+            firstDialogTimeoutExtra,
+            requireFirstDialog,
+            failIfDialogRemains,
+            confirmTexts,
+            progressKeywords,
+            clickActionButton,
+            labels
+        } = config;
+        const { state, wait, restoreZoom } = runtime;
 
-            unregisterCleanup = runtime.registerCleanup(finish);
+        async function waitForProgress(timeout = 10000) {
+            await wait(600);
+            const deadline = Date.now() + timeout;
+            while (Date.now() < deadline && state.isRunning) {
+                const notifications = [...document.querySelectorAll('[role="alert"], [role="status"], [aria-live="polite"], [aria-live="assertive"]')];
+                const busy = notifications.some((el) => {
+                    if (!isVisible(el)) return false;
+                    const text = (el.innerText || el.textContent || '').toLowerCase();
+                    return progressKeywords.some((kw) => text.includes(kw));
+                });
+                if (!busy) break;
+                await wait(500);
+            }
+        }
 
-            observer = new MutationObserver(() => {
-                if (!runtime.state.isRunning || !document.contains(dialog) || !isVisible(dialog)) {
-                    finish();
+        async function confirmAction() {
+            for (let index = 0; index < maxDialogs; index++) {
+                if (!state.isRunning) return false;
+
+                const timeout = index === 0 ? pressButtonDelay + firstDialogTimeoutExtra : Math.min(pressButtonDelay, 1000);
+                const dialog = await waitForDialog(runtime, timeout);
+
+                if (!state.isRunning) return false;
+
+                if (!dialog) {
+                    if (index === 0 && requireFirstDialog) {
+                        console.warn(labels.noDialogWarn);
+                        return false;
+                    }
+                    return true;
                 }
-            });
 
-            const target = document.body || document.documentElement;
-            if (target) {
-                observer.observe(target, { childList: true, subtree: true, attributes: true });
+                const confirmButton = findConfirmButton(dialog, confirmTexts);
+                if (!confirmButton) {
+                    console.warn(labels.noConfirmBtnWarn);
+                    return false;
+                }
+
+                const buttonLabel = labelOf(confirmButton);
+                confirmButton.click();
+                console.log(labels.confirmedDialog(index + 1, buttonLabel));
+
+                await waitForDialogClose(runtime, dialog, 5000);
             }
 
-            timerId = setTimeout(finish, timeout);
-        });
+            if (!state.isRunning) return false;
+
+            if (failIfDialogRemains && findVisibleDialog()) {
+                console.warn(labels.dialogStillOpenWarn);
+                return false;
+            }
+
+            await waitForProgress();
+            return true;
+        }
+
+        return async function runBatchCycle() {
+            if (!state.isRunning || state.cycleInProgress) return;
+            state.cycleInProgress = true;
+
+            try {
+                let attemptCount = 0;
+                let checkboxes = [];
+
+                while (attemptCount < maxCheckboxRetries && state.isRunning) {
+                    checkboxes = findCheckboxes();
+                    if (checkboxes.length > 0) break;
+
+                    window.scrollBy(0, 300);
+                    await wait(checkboxRetryDelay);
+                    attemptCount++;
+                }
+
+                if (!state.isRunning) return;
+
+                if (checkboxes.length === 0) {
+                    console.log(labels.noMorePhotos);
+                    state.finish();
+                    console.log(labels.completed(state.imageCount));
+                    return;
+                }
+
+                let targetBatchCount = checkboxes.length;
+                if (maxImageCount !== "ALL_PHOTOS") {
+                    const maxInt = parseInt(maxImageCount, 10);
+                    const remaining = Math.max(0, maxInt - state.imageCount);
+                    if (remaining <= 0) {
+                        state.finish();
+                        console.log(labels.targetAlreadyReached(maxImageCount));
+                        return;
+                    }
+                    targetBatchCount = Math.min(checkboxes.length, remaining);
+                }
+
+                const targetCheckboxes = checkboxes.slice(0, targetBatchCount);
+                const toSelect = targetCheckboxes.filter((cb) => cb.getAttribute('aria-checked') !== 'true');
+                toSelect.forEach((cb) => cb.click());
+                console.log(`[INFO] Selected ${targetBatchCount} photos (${toSelect.length} newly clicked).`);
+
+                await wait(pressButtonDelay);
+                if (!state.isRunning) return;
+
+                if (!clickActionButton()) {
+                    return;
+                }
+
+                const confirmed = await confirmAction();
+                if (!confirmed || !state.isRunning) {
+                    return;
+                }
+
+                state.imageCount += targetBatchCount;
+                const targetDisplay = maxImageCount === "ALL_PHOTOS" ? "All" : maxImageCount;
+                console.log(labels.batchDone(state.imageCount, targetDisplay));
+
+                if (maxImageCount !== "ALL_PHOTOS" && state.imageCount >= parseInt(maxImageCount, 10)) {
+                    state.finish();
+                    console.log(labels.targetReached(maxImageCount));
+                    return;
+                }
+            } catch (err) {
+                console.error(labels.cycleError, err);
+            } finally {
+                state.cycleInProgress = false;
+                if (!state.isRunning) {
+                    restoreZoom();
+                }
+            }
+        };
     }
 
     function findConfirmButton(dialog, confirmTexts, cancelTexts = COMMON_CANCEL_TEXTS) {
@@ -299,65 +416,6 @@
         } catch (e) {}
     }
 
-    async function waitForDeletionProgress(timeout = 10000) {
-        await wait(600);
-        const deadline = Date.now() + timeout;
-        while (Date.now() < deadline && state.isRunning) {
-            const notifications = [...document.querySelectorAll('[role="alert"], [role="status"], [aria-live="polite"], [aria-live="assertive"]')];
-            const busy = notifications.some((el) => {
-                if (!isVisible(el)) return false;
-                const text = (el.innerText || el.textContent || '').toLowerCase();
-                return text.includes('moving') || text.includes('deleting') || text.includes('déplacement') ||
-                       text.includes('verschoben') || text.includes('spostamento') || text.includes('movendo') ||
-                       text.includes('перемещение') || text.includes('이동 중') || text.includes('移動中') ||
-                       text.includes('正在移动') || text.includes('borrando');
-            });
-            if (!busy) break;
-            await wait(500);
-        }
-    }
-
-    async function confirmDeletion() {
-        for (let index = 0; index < MAX_DIALOGS; index++) {
-            if (!state.isRunning) return false;
-
-            const timeout = index === 0 ? TIME_CONFIG.press_button_delay + 3000 : Math.min(TIME_CONFIG.press_button_delay, 1000);
-            const dialog = await waitForDialog(runtime, timeout);
-
-            if (!state.isRunning) return false;
-
-            if (!dialog) {
-                if (index === 0) {
-                    console.warn('[WARN] Confirmation dialog did not appear. Retrying in next cycle...');
-                    return false;
-                }
-                return true;
-            }
-
-            const confirmButton = findConfirmButton(dialog, CONFIRM_TEXTS);
-            if (!confirmButton) {
-                console.warn('[WARN] Modal detected but could not locate a matching confirmation button (fail-closed). Please click manually if visible.');
-                return false;
-            }
-
-            const buttonLabel = labelOf(confirmButton);
-            confirmButton.click();
-            console.log(`[INFO] Confirmed dialog ${index + 1}: "${buttonLabel}"`);
-
-            await waitForDialogClose(runtime, dialog, 5000);
-        }
-
-        if (!state.isRunning) return false;
-
-        if (findVisibleDialog()) {
-            console.warn('[WARN] A dialog is still open after handling confirmations. Retrying in next cycle.');
-            return false;
-        }
-
-        await waitForDeletionProgress();
-        return true;
-    }
-
     function clickDeleteButton() {
         try {
             const deleteBtn = document.querySelector(SELECTORS.languageAgnosticDeleteButton);
@@ -396,79 +454,35 @@
         return false;
     }
 
-    async function deletionCycle() {
-        if (!state.isRunning || state.cycleInProgress) return;
-        state.cycleInProgress = true;
-
-        try {
-            let attemptCount = 0;
-            let checkboxes = [];
-
-            while (attemptCount < MAX_CHECKBOX_RETRIES && state.isRunning) {
-                checkboxes = findCheckboxes();
-                if (checkboxes.length > 0) break;
-
-                window.scrollBy(0, 300);
-                await wait(CHECKBOX_RETRY_DELAY);
-                attemptCount++;
-            }
-
-            if (!state.isRunning) return;
-
-            if (checkboxes.length === 0) {
-                console.log('[INFO] No more photos found.');
-                state.finish();
-                console.log(`[SUCCESS] Deletion completed! Total deleted: ${state.imageCount} photos. Tool exited.`);
-                return;
-            }
-
-            let targetBatchCount = checkboxes.length;
-            if (maxImageCount !== "ALL_PHOTOS") {
-                const maxInt = parseInt(maxImageCount, 10);
-                const remaining = Math.max(0, maxInt - state.imageCount);
-                if (remaining <= 0) {
-                    state.finish();
-                    console.log(`[SUCCESS] Target of ${maxImageCount} photos already reached. Tool exited.`);
-                    return;
-                }
-                targetBatchCount = Math.min(checkboxes.length, remaining);
-            }
-
-            const targetCheckboxes = checkboxes.slice(0, targetBatchCount);
-            const toSelect = targetCheckboxes.filter((cb) => cb.getAttribute('aria-checked') !== 'true');
-            toSelect.forEach((cb) => cb.click());
-            console.log(`[INFO] Selected ${targetBatchCount} photos (${toSelect.length} newly clicked).`);
-
-            await wait(TIME_CONFIG.press_button_delay);
-            if (!state.isRunning) return;
-
-            if (!clickDeleteButton()) {
-                return;
-            }
-
-            const confirmed = await confirmDeletion();
-            if (!confirmed || !state.isRunning) {
-                return;
-            }
-
-            state.imageCount += targetBatchCount;
-            const targetDisplay = maxImageCount === "ALL_PHOTOS" ? "All" : maxImageCount;
-            console.log(`[INFO] Deleted batch. Total so far: ${state.imageCount} / ${targetDisplay}`);
-
-            if (maxImageCount !== "ALL_PHOTOS" && state.imageCount >= parseInt(maxImageCount, 10)) {
-                state.finish();
-                console.log(`[SUCCESS] Target of ${maxImageCount} photos deleted as requested. Tool exited.`);
-                return;
-            }
-        } catch (err) {
-            console.error('[ERROR] Unexpected error in deletion cycle:', err);
-        } finally {
-            state.cycleInProgress = false;
-            if (!state.isRunning) {
-                restoreZoom();
-            }
+    const deletionCycle = createPhotoBatchRunner({
+        runtime,
+        maxImageCount,
+        pressButtonDelay: TIME_CONFIG.press_button_delay,
+        maxCheckboxRetries: MAX_CHECKBOX_RETRIES,
+        checkboxRetryDelay: CHECKBOX_RETRY_DELAY,
+        maxDialogs: MAX_DIALOGS,
+        firstDialogTimeoutExtra: 3000,
+        requireFirstDialog: true,
+        failIfDialogRemains: true,
+        confirmTexts: CONFIRM_TEXTS,
+        progressKeywords: [
+            'moving', 'deleting', 'déplacement', 'verschoben', 'spostamento',
+            'movendo', 'перемещение', '이동 중', '移動中', '正在移动', 'borrando'
+        ],
+        clickActionButton: clickDeleteButton,
+        labels: {
+            noDialogWarn: '[WARN] Confirmation dialog did not appear. Retrying in next cycle...',
+            noConfirmBtnWarn: '[WARN] Modal detected but could not locate a matching confirmation button (fail-closed). Please click manually if visible.',
+            confirmedDialog: (num, label) => `[INFO] Confirmed dialog ${num}: "${label}"`,
+            dialogStillOpenWarn: '[WARN] A dialog is still open after handling confirmations. Retrying in next cycle.',
+            noMorePhotos: '[INFO] No more photos found.',
+            completed: (count) => `[SUCCESS] Deletion completed! Total deleted: ${count} photos. Tool exited.`,
+            targetAlreadyReached: (max) => `[SUCCESS] Target of ${max} photos already reached. Tool exited.`,
+            batchDone: (count, target) => `[INFO] Deleted batch. Total so far: ${count} / ${target}`,
+            targetReached: (max) => `[SUCCESS] Target of ${max} photos deleted as requested. Tool exited.`,
+            cycleError: '[ERROR] Unexpected error in deletion cycle:'
         }
-    }
+    });
 
     const isEnglish = window.location.search.includes('hl=en') || (document.documentElement && document.documentElement.lang && document.documentElement.lang.startsWith('en'));
     if (!isEnglish) {

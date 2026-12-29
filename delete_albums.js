@@ -18,7 +18,7 @@
     };
 
     const DELETE_ALBUM_TEXTS = [
-        'delete album', 'supprimer l\'album', 'álbum eliminar', 'album löschen',
+        'delete album', 'supprimer l\'album', 'eliminar álbum', 'album löschen',
         'elimina album', 'excluir álbum', 'album verwijderen', 'удалить альбом',
         '앨범 삭제', 'アルバムを削除', '删除相册'
     ];
@@ -166,12 +166,7 @@
     const findVisibleDialog = (dialogSelector = COMMON_SELECTORS.dialog) =>
         [...document.querySelectorAll(dialogSelector)].find(isVisible) || null;
 
-    function waitForDialog(runtime, timeout, dialogSelector = COMMON_SELECTORS.dialog) {
-        if (!runtime.state.isRunning) return Promise.resolve(null);
-
-        const existing = findVisibleDialog(dialogSelector);
-        if (existing) return Promise.resolve(existing);
-
+    function observeDomCondition(runtime, checkFn, timeout, onTimeout = checkFn) {
         return new Promise((resolve) => {
             let settled = false;
             let observer = null;
@@ -193,7 +188,7 @@
                     unregisterCleanup();
                     unregisterCleanup = null;
                 }
-                resolve(runtime.state.isRunning ? result : null);
+                resolve(result);
             };
 
             unregisterCleanup = runtime.registerCleanup(() => finish(null));
@@ -203,9 +198,9 @@
                     finish(null);
                     return;
                 }
-                const dialog = findVisibleDialog(dialogSelector);
-                if (dialog) {
-                    finish(dialog);
+                const value = checkFn();
+                if (value) {
+                    finish(value);
                 }
             });
 
@@ -215,9 +210,19 @@
             }
 
             timerId = setTimeout(() => {
-                finish(findVisibleDialog(dialogSelector));
+                finish(runtime.state.isRunning ? onTimeout() : null);
             }, timeout);
         });
+    }
+
+    function waitForDialog(runtime, timeout, dialogSelector = COMMON_SELECTORS.dialog) {
+        if (!runtime.state.isRunning) return Promise.resolve(null);
+
+        const existing = findVisibleDialog(dialogSelector);
+        if (existing) return Promise.resolve(existing);
+
+        const check = () => findVisibleDialog(dialogSelector);
+        return observeDomCondition(runtime, check, timeout, check);
     }
 
     function waitForDialogClose(runtime, dialog, timeout = 5000) {
@@ -225,45 +230,157 @@
             return Promise.resolve();
         }
 
-        return new Promise((resolve) => {
-            let settled = false;
-            let observer = null;
-            let timerId = null;
-            let unregisterCleanup = null;
+        const isClosed = () => !document.contains(dialog) || !isVisible(dialog);
+        return observeDomCondition(runtime, isClosed, timeout, () => true).then(() => undefined);
+    }
 
-            const finish = () => {
-                if (settled) return;
-                settled = true;
-                if (observer) {
-                    observer.disconnect();
-                    observer = null;
-                }
-                if (timerId !== null) {
-                    clearTimeout(timerId);
-                    timerId = null;
-                }
-                if (unregisterCleanup) {
-                    unregisterCleanup();
-                    unregisterCleanup = null;
-                }
-                resolve();
-            };
+    function createPhotoBatchRunner(config) {
+        const {
+            runtime,
+            maxImageCount,
+            pressButtonDelay,
+            maxCheckboxRetries,
+            checkboxRetryDelay,
+            maxDialogs,
+            firstDialogTimeoutExtra,
+            requireFirstDialog,
+            failIfDialogRemains,
+            confirmTexts,
+            progressKeywords,
+            clickActionButton,
+            labels
+        } = config;
+        const { state, wait, restoreZoom } = runtime;
 
-            unregisterCleanup = runtime.registerCleanup(finish);
+        async function waitForProgress(timeout = 10000) {
+            await wait(600);
+            const deadline = Date.now() + timeout;
+            while (Date.now() < deadline && state.isRunning) {
+                const notifications = [...document.querySelectorAll('[role="alert"], [role="status"], [aria-live="polite"], [aria-live="assertive"]')];
+                const busy = notifications.some((el) => {
+                    if (!isVisible(el)) return false;
+                    const text = (el.innerText || el.textContent || '').toLowerCase();
+                    return progressKeywords.some((kw) => text.includes(kw));
+                });
+                if (!busy) break;
+                await wait(500);
+            }
+        }
 
-            observer = new MutationObserver(() => {
-                if (!runtime.state.isRunning || !document.contains(dialog) || !isVisible(dialog)) {
-                    finish();
+        async function confirmAction() {
+            for (let index = 0; index < maxDialogs; index++) {
+                if (!state.isRunning) return false;
+
+                const timeout = index === 0 ? pressButtonDelay + firstDialogTimeoutExtra : Math.min(pressButtonDelay, 1000);
+                const dialog = await waitForDialog(runtime, timeout);
+
+                if (!state.isRunning) return false;
+
+                if (!dialog) {
+                    if (index === 0 && requireFirstDialog) {
+                        console.warn(labels.noDialogWarn);
+                        return false;
+                    }
+                    return true;
                 }
-            });
 
-            const target = document.body || document.documentElement;
-            if (target) {
-                observer.observe(target, { childList: true, subtree: true, attributes: true });
+                const confirmButton = findConfirmButton(dialog, confirmTexts);
+                if (!confirmButton) {
+                    console.warn(labels.noConfirmBtnWarn);
+                    return false;
+                }
+
+                const buttonLabel = labelOf(confirmButton);
+                confirmButton.click();
+                console.log(labels.confirmedDialog(index + 1, buttonLabel));
+
+                await waitForDialogClose(runtime, dialog, 5000);
             }
 
-            timerId = setTimeout(finish, timeout);
-        });
+            if (!state.isRunning) return false;
+
+            if (failIfDialogRemains && findVisibleDialog()) {
+                console.warn(labels.dialogStillOpenWarn);
+                return false;
+            }
+
+            await waitForProgress();
+            return true;
+        }
+
+        return async function runBatchCycle() {
+            if (!state.isRunning || state.cycleInProgress) return;
+            state.cycleInProgress = true;
+
+            try {
+                let attemptCount = 0;
+                let checkboxes = [];
+
+                while (attemptCount < maxCheckboxRetries && state.isRunning) {
+                    checkboxes = findCheckboxes();
+                    if (checkboxes.length > 0) break;
+
+                    window.scrollBy(0, 300);
+                    await wait(checkboxRetryDelay);
+                    attemptCount++;
+                }
+
+                if (!state.isRunning) return;
+
+                if (checkboxes.length === 0) {
+                    console.log(labels.noMorePhotos);
+                    state.finish();
+                    console.log(labels.completed(state.imageCount));
+                    return;
+                }
+
+                let targetBatchCount = checkboxes.length;
+                if (maxImageCount !== "ALL_PHOTOS") {
+                    const maxInt = parseInt(maxImageCount, 10);
+                    const remaining = Math.max(0, maxInt - state.imageCount);
+                    if (remaining <= 0) {
+                        state.finish();
+                        console.log(labels.targetAlreadyReached(maxImageCount));
+                        return;
+                    }
+                    targetBatchCount = Math.min(checkboxes.length, remaining);
+                }
+
+                const targetCheckboxes = checkboxes.slice(0, targetBatchCount);
+                const toSelect = targetCheckboxes.filter((cb) => cb.getAttribute('aria-checked') !== 'true');
+                toSelect.forEach((cb) => cb.click());
+                console.log(`[INFO] Selected ${targetBatchCount} photos (${toSelect.length} newly clicked).`);
+
+                await wait(pressButtonDelay);
+                if (!state.isRunning) return;
+
+                if (!clickActionButton()) {
+                    return;
+                }
+
+                const confirmed = await confirmAction();
+                if (!confirmed || !state.isRunning) {
+                    return;
+                }
+
+                state.imageCount += targetBatchCount;
+                const targetDisplay = maxImageCount === "ALL_PHOTOS" ? "All" : maxImageCount;
+                console.log(labels.batchDone(state.imageCount, targetDisplay));
+
+                if (maxImageCount !== "ALL_PHOTOS" && state.imageCount >= parseInt(maxImageCount, 10)) {
+                    state.finish();
+                    console.log(labels.targetReached(maxImageCount));
+                    return;
+                }
+            } catch (err) {
+                console.error(labels.cycleError, err);
+            } finally {
+                state.cycleInProgress = false;
+                if (!state.isRunning) {
+                    restoreZoom();
+                }
+            }
+        };
     }
 
     function findConfirmButton(dialog, confirmTexts, cancelTexts = COMMON_CANCEL_TEXTS) {

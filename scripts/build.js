@@ -24,6 +24,59 @@ function isWordChar(ch) {
     return ch !== undefined && /[a-zA-Z0-9_$]/.test(ch);
 }
 
+function skipLineComment(code, i) {
+    i += 2;
+    while (i < code.length && code[i] !== '\n') i++;
+    return i;
+}
+
+function skipBlockComment(code, i) {
+    i += 2;
+    while (i < code.length && !(code[i] === '*' && code[i + 1] === '/')) i++;
+    return i + 2;
+}
+
+function readStringLiteral(code, start) {
+    const quote = code[start];
+    let text = quote;
+    let i = start + 1;
+    while (i < code.length) {
+        const c = code[i];
+        text += c;
+        if (c === '\\' && i + 1 < code.length) {
+            text += code[i + 1];
+            i += 2;
+            continue;
+        }
+        i++;
+        if (c === quote) break;
+    }
+    return { text, nextIndex: i, quote };
+}
+
+function readRegexLiteral(code, start) {
+    let text = code[start];
+    let i = start + 1;
+    let inCharClass = false;
+    while (i < code.length) {
+        const c = code[i];
+        text += c;
+        if (c === '\\' && i + 1 < code.length) {
+            text += code[i + 1];
+            i += 2;
+            continue;
+        }
+        if (c === '[') inCharClass = true;
+        else if (c === ']') inCharClass = false;
+        i++;
+        if (c === '/' && !inCharClass) break;
+    }
+    while (i < code.length && /[a-zA-Z]/.test(code[i])) {
+        text += code[i++];
+    }
+    return { text, nextIndex: i };
+}
+
 /**
  * Lightweight, zero-dependency JS minifier for bookmarklet generation.
  * Preserves string literals, template literals, and regex literals while
@@ -58,80 +111,45 @@ function minifyJs(code) {
         const ch = code[i];
         const next = code[i + 1];
 
-        // Whitespace
         if (/\s/.test(ch)) {
             pendingSpace = true;
             i++;
             continue;
         }
 
-        // Line comment
         if (ch === '/' && next === '/') {
-            i += 2;
-            while (i < len && code[i] !== '\n') i++;
+            i = skipLineComment(code, i);
             pendingSpace = true;
             continue;
         }
 
-        // Block comment
         if (ch === '/' && next === '*') {
-            i += 2;
-            while (i < len && !(code[i] === '*' && code[i + 1] === '/')) i++;
-            i += 2;
+            i = skipBlockComment(code, i);
             pendingSpace = true;
             continue;
         }
 
-        // String or template literal
         if (ch === '\'' || ch === '"' || ch === '`') {
             if (pendingSpace) {
                 emitSpaceIfNeeded(ch);
                 pendingSpace = false;
             }
-            const quote = ch;
-            out += ch;
-            i++;
-            while (i < len) {
-                const c = code[i];
-                out += c;
-                if (c === '\\' && i + 1 < len) {
-                    out += code[i + 1];
-                    i += 2;
-                    continue;
-                }
-                i++;
-                if (c === quote) break;
-            }
-            lastNonSpace = quote;
+            const token = readStringLiteral(code, i);
+            out += token.text;
+            i = token.nextIndex;
+            lastNonSpace = token.quote;
             lastTokenWord = '';
             continue;
         }
 
-        // Regex literal
         if (ch === '/' && canStartRegex()) {
             if (pendingSpace) {
                 emitSpaceIfNeeded(ch);
                 pendingSpace = false;
             }
-            out += ch;
-            i++;
-            let inCharClass = false;
-            while (i < len) {
-                const c = code[i];
-                out += c;
-                if (c === '\\' && i + 1 < len) {
-                    out += code[i + 1];
-                    i += 2;
-                    continue;
-                }
-                if (c === '[') inCharClass = true;
-                else if (c === ']') inCharClass = false;
-                i++;
-                if (c === '/' && !inCharClass) break;
-            }
-            while (i < len && /[a-zA-Z]/.test(code[i])) {
-                out += code[i++];
-            }
+            const token = readRegexLiteral(code, i);
+            out += token.text;
+            i = token.nextIndex;
             lastNonSpace = '/';
             lastTokenWord = '';
             continue;

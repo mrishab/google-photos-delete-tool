@@ -18,7 +18,7 @@
     };
 
     const DELETE_ALBUM_TEXTS = [
-        'delete album', 'supprimer l\'album', 'álbum eliminar', 'album löschen',
+        'delete album', 'supprimer l\'album', 'eliminar álbum', 'album löschen',
         'elimina album', 'excluir álbum', 'album verwijderen', 'удалить альбом',
         '앨범 삭제', 'アルバムを削除', '删除相册'
     ];
