@@ -1,5 +1,10 @@
 name: Dependabot auto-merge
-on: pull_request
+
+on:
+  pull_request:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -8,13 +13,36 @@ permissions:
 jobs:
   dependabot:
     runs-on: ubuntu-latest
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]'
     steps:
-      - name: Merge Dependabot PR
-        run: |
-          if [ "$(gh pr view "$PR_URL" --json state --jq .state)" = "OPEN" ]; then
-            gh pr merge --merge "$PR_URL"
-          fi
+      - name: Merge Dependabot PRs
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          MERGE_METHOD: --merge
+        run: |
+          merge_one() {
+            url="$1"
+            num="${url##*/}"
+            [ "$(gh pr view "$url" --json state --jq .state)" = "OPEN" ] || return 0
+            if gh pr merge "$MERGE_METHOD" "$url" >/dev/null 2>&1; then
+              echo "merged $url"
+              return 0
+            fi
+            gh api -X PUT "repos/$GH_REPO/pulls/$num/update-branch" >/dev/null 2>&1 || true
+            sleep 10
+            if gh pr merge "$MERGE_METHOD" "$url" >/dev/null 2>&1; then
+              echo "merged $url after branch update"
+            else
+              echo "not mergeable yet: $url"
+            fi
+          }
+          if [ -n "$PR_URL" ]; then
+            merge_one "$PR_URL"
+          else
+            gh pr list --state open --limit 100 --json url,author \
+              --jq '.[] | select(.author.login == "app/dependabot") | .url' | while read -r u; do
+              merge_one "$u"
+            done
+          fi
