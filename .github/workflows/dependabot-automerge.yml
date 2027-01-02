@@ -26,16 +26,19 @@ jobs:
             url="$1"
             num="${url##*/}"
             [ "$(gh pr view "$url" --json state --jq .state)" = "OPEN" ] || return 0
-            if gh pr merge "$MERGE_METHOD" "$url" >/dev/null 2>&1; then
-              echo "merged $url"
-              return 0
-            fi
-            gh api -X PUT "repos/$GH_REPO/pulls/$num/update-branch" >/dev/null 2>&1 || true
-            sleep 10
-            if gh pr merge "$MERGE_METHOD" "$url" >/dev/null 2>&1; then
+            echo "== $url"
+            out=$(gh pr merge "$MERGE_METHOD" "$url" 2>&1) && { echo "merged $url"; return 0; }
+            echo "$out" | tail -2
+            # Heads behind the base branch are blocked by the non_fast_forward rule:
+            # bring the branch up to date, then retry.
+            upd=$(gh api -X PUT "repos/$GH_REPO/pulls/$num/update-branch" 2>&1) || true
+            echo "$upd" | head -c 200; echo
+            sleep 15
+            if out=$(gh pr merge "$MERGE_METHOD" "$url" 2>&1); then
               echo "merged $url after branch update"
             else
-              echo "not mergeable yet: $url"
+              echo "$out" | tail -2
+              echo "STILL NOT MERGEABLE: $url"
             fi
           }
           if [ -n "$PR_URL" ]; then
